@@ -7,7 +7,7 @@
   3. (host, port) + (ip, port) 双重去重 → 按 Ping/Score 预排序 → 按上限截断（保护 Worker 免费额度）
   4. 并发调用检测 Worker（仅对瞬态超时重试，遇 HTTP 429 自动熔断）
   5. 合并静态多端口三网优选域名与优选 API 端点，并发执行真 Cloudflare 探活（不消耗 Worker 额度）
-  6. 住宅与低延迟出口分配多条不同主机的活跃优选入口轮换，生成 public/data.json + index.html + nodes.txt
+  6. 住宅与低延迟出口分配多条不同主机的活跃优选入口轮换，生成 public/data.json + index.html + nodes.txt + clash.yaml + sub.txt
 
 配置全部来自环境变量。模板仓库约定：用户只需在仓库里配置 Secret `DOMAIN`，
 工作流会拼出检测地址；本地运行时可以直接设置 CHECK_WORKER。
@@ -663,6 +663,7 @@ class Node:
     country_code: str
     ping: int | None = None
     score: int | None = None
+    ovpn_config: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -711,6 +712,7 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
                 country_code=(row.get("country_short") or "").strip().upper(),
                 ping=row.get("ping"),
                 score=row.get("score"),
+                ovpn_config=config,
             )
         )
     return nodes
@@ -1253,6 +1255,148 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _ovpn_block(config: str, tag: str) -> str:
+    match = re.search(rf"<{tag}>\s*(.*?)\s*</{tag}>", config, re.S)
+    return match.group(1).strip() if match else ""
+
+
+def _yaml_block(text: str, indent: str) -> str:
+    return "\n".join(indent + line for line in text.splitlines())
+
+
+def build_clash_yaml(data: dict[str, Any], ovpn_configs: dict[tuple[str, int], str]) -> str:
+    """生成 Mihomo/Clash 配置：同一批检测通过的节点改走 OpenVPN(TCP) 出站。
+
+    SSTP 本身 Clash 不支持；VPNGate 节点同时提供 OpenVPN TCP 入口，
+    Mihomo >= 1.19.34 支持 openvpn 出站。直连握手在部分网络可能被干扰，
+    需要前置时自行给节点加 dialer-proxy。
+    """
+    lines = [
+        "# VPN Gate 住宅节点（Clash/Mihomo 版，OpenVPN TCP 出站，需内核 >= 1.19.34）",
+        "# 由 gate 流水线自动生成；SSTP 小火箭订阅见 nodes.txt / data.json",
+        "mixed-port: 7890",
+        "allow-lan: false",
+        "mode: rule",
+        "log-level: info",
+        "ipv6: false",
+        "dns:",
+        "  enable: true",
+        "  listen: 127.0.0.1:1053",
+        "  ipv6: false",
+        "  enhanced-mode: fake-ip",
+        "  nameserver:",
+        "    - https://8.8.8.8/dns-query#节点选择",
+        "    - https://1.1.1.1/dns-query#节点选择",
+        "  default-nameserver:",
+        "    - 223.5.5.5",
+        "",
+        "proxies:",
+    ]
+    groups: dict[str, list[str]] = {}
+    ordered = sorted(
+        data["countries"].items(),
+        key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
+    )
+    for code, group in ordered:
+        name_zh = COUNTRY_ZH.get(code) or group.get("name") or code
+        nodes = sorted(
+            group["nodes"],
+            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
+        )
+        counters = {"residential": 0, "datacenter": 0, "unknown": 0}
+        for node in nodes:
+            config = ovpn_configs.get((node["host"], int(node["port"])), "")
+            ca = _ovpn_block(config, "ca")
+            cert = _ovpn_block(config, "cert")
+            key = _ovpn_block(config, "key")
+            if not (ca and cert and key):
+                continue
+            kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
+            counters[kind_key] += 1
+            kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
+            proxy_name = f"{code}-{name_zh}{kind}-{counters[kind_key]:02d}"
+            cipher_match = re.search(r"^cipher\s+(\S+)", config, re.M)
+            auth_match = re.search(r"^auth\s+(\S+)", config, re.M)
+            cipher = cipher_match.group(1) if cipher_match else "AES-128-CBC"
+            auth = auth_match.group(1) if auth_match else "SHA1"
+            server = node.get("ip") or node["host"]
+            lines += [
+                f'  - name: "{proxy_name}"',
+                "    type: openvpn",
+                f"    server: {server}",
+                f"    port: {int(node['port'])}",
+                "    proto: tcp",
+                "    udp: false",
+                '    username: "vpn"',
+                '    password: "vpn"',
+                f"    cipher: {cipher}",
+                "    data-ciphers: [AES-128-GCM, AES-256-GCM, AES-128-CBC]",
+                "    data-ciphers-fallback: AES-128-CBC",
+                f"    auth: {auth}",
+                '    comp-lzo: "no"',
+                "    ca: |",
+                _yaml_block(ca, "      "),
+                "    cert: |",
+                _yaml_block(cert, "      "),
+                "    key: |",
+                _yaml_block(key, "      "),
+            ]
+            groups.setdefault(f"{name_zh}家宽", []).append(proxy_name)
+
+    if not groups:
+        return ""
+
+    lines += ["", "proxy-groups:"]
+    all_names = [n for names in groups.values() for n in names]
+    for group_name, names in groups.items():
+        lines += [
+            f'  - name: "{group_name}"',
+            "    type: url-test",
+            "    url: http://www.gstatic.com/generate_204",
+            "    interval: 300",
+            "    proxies:",
+        ]
+        lines += [f'      - "{n}"' for n in names]
+    lines += [
+        '  - name: "节点选择"',
+        "    type: select",
+        "    proxies:",
+    ]
+    lines += [f'      - "{g}"' for g in groups]
+    lines += [f'      - "{n}"' for n in all_names]
+    lines += ["      - DIRECT", "", "rules:", "  - MATCH,节点选择", ""]
+    return "\n".join(lines)
+
+
+def build_shadowrocket_sub(data: dict[str, Any]) -> str:
+    """生成小火箭订阅内容：全部可用节点的 sstp 链接，Base64 编码。
+
+    小火箭把订阅地址返回的 Base64 内容解码成节点列表，并可定时刷新；
+    因此 sub.txt 发布后，扫码订阅即可自动更新，不必逐个扫节点码。
+    """
+    lines: list[str] = []
+    ordered = sorted(
+        data["countries"].items(),
+        key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
+    )
+    for code, group in ordered:
+        name_zh = COUNTRY_ZH.get(code) or group.get("name") or code
+        nodes = sorted(
+            group["nodes"],
+            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
+        )
+        counters = {"residential": 0, "datacenter": 0, "unknown": 0}
+        for node in nodes:
+            kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
+            counters[kind_key] += 1
+            kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
+            remark = sanitize_remark(f"{code}-{name_zh}{kind}-{counters[kind_key]:02d}")
+            lines.append(f"sstp://vpn:vpn@{node['host']}:{node['port']}#{remark}")
+    if not lines:
+        return ""
+    return base64.b64encode(("\n".join(lines) + "\n").encode("utf-8")).decode("ascii") + "\n"
+
+
 def atomic_write_text(path: str, text: str) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
@@ -1263,15 +1407,22 @@ def atomic_write_text(path: str, text: str) -> None:
 
 
 def write_outputs(
-    data: dict[str, Any], cfg: Config, edge_hosts: list[str]
+    data: dict[str, Any],
+    cfg: Config,
+    edge_hosts: list[str],
+    ovpn_configs: dict[tuple[str, int], str] | None = None,
 ) -> tuple[str, str, str, str]:
     os.makedirs(cfg.public_dir, exist_ok=True)
     data_path = os.path.join(cfg.public_dir, "data.json")
     html_path = os.path.join(cfg.public_dir, "index.html")
     nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
+    clash_path = os.path.join(cfg.public_dir, "clash.yaml")
+    sub_path = os.path.join(cfg.public_dir, "sub.txt")
 
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
     data["stats"]["exported_nodes"] = len([line for line in nodes_text.splitlines() if line.strip()])
+    clash_yaml = build_clash_yaml(data, ovpn_configs or {})
+    data["stats"]["clash_proxies"] = clash_yaml.count("type: openvpn")
 
     atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
@@ -1288,6 +1439,11 @@ def write_outputs(
         )
     atomic_write_text(html_path, html)
     atomic_write_text(nodes_path, nodes_text)
+    if clash_yaml:
+        atomic_write_text(clash_path, clash_yaml)
+    shadowrocket_sub = build_shadowrocket_sub(data)
+    if shadowrocket_sub:
+        atomic_write_text(sub_path, shadowrocket_sub)
     return data_path, html_path, nodes_path, nodes_text
 
 
@@ -1422,12 +1578,14 @@ def main() -> None:
         worker_requests=worker_requests,
     )
 
-    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
+    ovpn_configs = {(n.host, n.port): n.ovpn_config for n in unique_nodes if n.ovpn_config}
+    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts, ovpn_configs)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     log("RESULT", f"可用出口 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
     log("WEBSITE", f"生成 {_display_path(data_path)}")
     log("WEBSITE", f"生成 {_display_path(html_path)}")
     log("WEBSITE", f"生成 {_display_path(nodes_path)}")
+    log("WEBSITE", f"生成 clash.yaml（{data['stats'].get('clash_proxies', 0)} 个 OpenVPN 节点）+ sub.txt（小火箭订阅）")
     log("USAGE", f"把 {cfg.nodes_url} 填入 edgetunnel 后台「自定义优选 IP」")
     write_step_summary(data, nodes_count, cfg)
     log("WEBSITE", "完成（GitHub Pages 部署由 workflow 执行）")

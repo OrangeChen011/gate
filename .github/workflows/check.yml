@@ -23,7 +23,7 @@ on:
         default: '25'
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -68,6 +68,27 @@ jobs:
           EDGE_PER_NODE: '3'
           MIN_SUCCESS_RATIO: '0'
         run: python vpngate.py
+
+      - name: Publish jsDelivr mirror (dist branch)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          tmp="$(mktemp -d)"
+          cp public/sub.txt public/clash.yaml public/nodes.txt public/data.json "$tmp/"
+          cd "$tmp"
+          git init -q -b dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sub.txt clash.yaml nodes.txt data.json
+          git commit -q -m "Update mirror $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dist
+          for f in sub.txt clash.yaml nodes.txt data.json; do
+            curl -sS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@dist/${f}" || true
+            echo
+          done
+          echo "jsDelivr 镜像：https://cdn.jsdelivr.net/gh/${GITHUB_REPOSITORY}@dist/sub.txt"
 
       - name: Ensure GitHub Pages is enabled
         env:

@@ -65,8 +65,8 @@ jobs:
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '150' }}
           CHECK_RETRIES: '1'
           EDGE_PER_NODE: '1'
-          MAX_LATENCY_MS: '3000'
           VERIFY_PASSES: '2'
+          KEEP_FASTEST: '30'
           MIN_SUCCESS_RATIO: '0'
         run: python vpngate.py
 

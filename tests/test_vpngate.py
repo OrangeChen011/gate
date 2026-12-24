@@ -466,3 +466,18 @@ def test_recheck_success_drops_flaky_nodes(monkeypatch):
     assert results[0]["attempts"] == 2
     assert results[1]["success"] is False
     assert "复验未通过" in results[1]["error"]
+
+
+def test_apply_keep_fastest_keeps_lowest_latency():
+    results = [
+        {"host": "a.opengw.net", "port": 443, "success": True, "latency_ms": 3000},
+        {"host": "b.opengw.net", "port": 443, "success": True, "latency_ms": 1200},
+        {"host": "c.opengw.net", "port": 443, "success": True, "latency_ms": 2000},
+        {"host": "d.opengw.net", "port": 443, "success": False, "latency_ms": None},
+    ]
+    removed = vpngate.apply_keep_fastest(results, 2)
+    assert removed == 1
+    assert [r["success"] for r in results] == [False, True, True, False]
+    assert results[0]["status"] == "filtered"
+    assert vpngate.apply_keep_fastest(results, 0) == 0
+    assert vpngate.apply_keep_fastest(results, 30) == 0

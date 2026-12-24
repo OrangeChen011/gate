@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Iterable
 from urllib.parse import quote, urlsplit
@@ -381,6 +381,8 @@ class Config:
     edge_probe_timeout: float = 3.5
     probe_edges: bool = True
     merge_mirror: bool = True
+    max_latency_ms: int = 0
+    verify_passes: int = 1
 
     @classmethod
     def load(cls) -> "Config":
@@ -429,6 +431,8 @@ class Config:
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=_env_bool("PROBE_EDGES", True),
             merge_mirror=_env_bool("MERGE_MIRROR", True),
+            max_latency_ms=_env_int("MAX_LATENCY_MS", 0, minimum=0),
+            verify_passes=_env_int("VERIFY_PASSES", 1, minimum=1),
         )
 
 
@@ -952,6 +956,68 @@ def check_all(
     if stop_event.is_set():
         log("CLOUDFLARE WORKER", "检测到 HTTP 429 限流，已自动熔断剩余检测以保护免费额度")
     return results, timed_out
+
+
+def apply_latency_cap(results: list[dict[str, Any]], max_latency_ms: int) -> int:
+    """延迟超过上限的成功节点降为失败（不发布）；返回被过滤数量。0 表示不限。"""
+    if max_latency_ms <= 0:
+        return 0
+    removed = 0
+    for result in results:
+        if not result.get("success"):
+            continue
+        latency = result.get("latency_ms")
+        if latency is None or latency > max_latency_ms:
+            result["success"] = False
+            result["status"] = "filtered"
+            result["error"] = f"延迟 {latency}ms 超过上限 {max_latency_ms}ms"
+            removed += 1
+    return removed
+
+
+def recheck_success(
+    results: list[dict[str, Any]],
+    nodes_by_key: dict[tuple[str, int], Node],
+    session: requests.Session,
+    cfg: Config,
+) -> tuple[int, int]:
+    """对当前成功节点再验一轮；复验失败或超延迟上限的降为失败。
+
+    返回 (复验后仍成功的数量, 本轮消耗的 Worker 请求数)。
+    """
+    alive = [r for r in results if r.get("success")]
+    subset = [
+        nodes_by_key[(r["host"], int(r["port"]))]
+        for r in alive
+        if (r.get("host"), int(r.get("port") or 0)) in nodes_by_key
+    ]
+    if not subset:
+        return 0, 0
+    # 复验不重试：一次不过即淘汰，避免偶尔通一次的节点混进来
+    recheck_results, _ = check_all(subset, session, replace(cfg, check_retries=0))
+    apply_latency_cap(recheck_results, cfg.max_latency_ms)
+    by_key = {(r.get("host"), int(r.get("port") or 0)): r for r in recheck_results}
+    requests_used = 0
+    still_alive = 0
+    for result in alive:
+        key = (result.get("host"), int(result.get("port") or 0))
+        again = by_key.get(key)
+        if again is None:
+            continue
+        requests_used += int(again.get("attempts") or 0)
+        result["attempts"] = int(result.get("attempts") or 0) + int(again.get("attempts") or 0)
+        if again.get("success"):
+            # 发布延迟取两轮较差值，避免单轮偶然低延迟冒充稳定
+            latencies = [x for x in (result.get("latency_ms"), again.get("latency_ms")) if x is not None]
+            if latencies:
+                result["latency_ms"] = max(latencies)
+            result["checked_at"] = again.get("checked_at") or result.get("checked_at")
+            still_alive += 1
+        else:
+            result["success"] = False
+            result["status"] = "filtered"
+            result["error"] = f"复验未通过: {again.get('error') or '检测失败'}"
+    return still_alive, requests_used
 
 
 # ---------------------------------------------------------------------------
@@ -1533,6 +1599,24 @@ def main() -> None:
 
     check_started = time.time()
     results, timed_out = check_all(unique_nodes, worker_session, cfg)
+
+    removed = apply_latency_cap(results, cfg.max_latency_ms)
+    if removed:
+        log(
+            "CLOUDFLARE WORKER",
+            f"延迟上限 {cfg.max_latency_ms}ms 过滤 {removed} 个慢节点，"
+            f"剩余 {sum(1 for r in results if r.get('success'))} 个",
+        )
+    nodes_by_key = {(n.host, n.port): n for n in unique_nodes}
+    for pass_no in range(2, cfg.verify_passes + 1):
+        alive_before = sum(1 for r in results if r.get("success"))
+        if not alive_before:
+            break
+        still_alive, _ = recheck_success(results, nodes_by_key, worker_session, cfg)
+        log(
+            "CLOUDFLARE WORKER",
+            f"第 {pass_no} 轮复验: {alive_before} 个候选，{still_alive} 个仍通过",
+        )
     elapsed = time.time() - check_started
 
     success = [r for r in results if r.get("success")]

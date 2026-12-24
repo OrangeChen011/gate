@@ -383,6 +383,7 @@ class Config:
     merge_mirror: bool = True
     max_latency_ms: int = 0
     verify_passes: int = 1
+    keep_fastest: int = 0
 
     @classmethod
     def load(cls) -> "Config":
@@ -433,6 +434,7 @@ class Config:
             merge_mirror=_env_bool("MERGE_MIRROR", True),
             max_latency_ms=_env_int("MAX_LATENCY_MS", 0, minimum=0),
             verify_passes=_env_int("VERIFY_PASSES", 1, minimum=1),
+            keep_fastest=_env_int("KEEP_FASTEST", 0, minimum=0),
         )
 
 
@@ -972,6 +974,27 @@ def apply_latency_cap(results: list[dict[str, Any]], max_latency_ms: int) -> int
             result["status"] = "filtered"
             result["error"] = f"延迟 {latency}ms 超过上限 {max_latency_ms}ms"
             removed += 1
+    return removed
+
+
+def apply_keep_fastest(results: list[dict[str, Any]], keep: int) -> int:
+    """成功节点按延迟排序只保留最快的 keep 个；返回被过滤数量。0 表示不限。
+
+    固定延迟阈值每批波动太大（检测机房不同），按名次截取能保证每批
+    都有稳定数量的当前最快节点。
+    """
+    if keep <= 0:
+        return 0
+    alive = [r for r in results if r.get("success")]
+    if len(alive) <= keep:
+        return 0
+    alive.sort(key=lambda r: (r.get("latency_ms") is None, r.get("latency_ms") or 0))
+    removed = 0
+    for result in alive[keep:]:
+        result["success"] = False
+        result["status"] = "filtered"
+        result["error"] = f"延迟 {result.get('latency_ms')}ms 排名靠后，仅保留最快 {keep} 个"
+        removed += 1
     return removed
 
 
@@ -1616,6 +1639,12 @@ def main() -> None:
         log(
             "CLOUDFLARE WORKER",
             f"第 {pass_no} 轮复验: {alive_before} 个候选，{still_alive} 个仍通过",
+        )
+    trimmed = apply_keep_fastest(results, cfg.keep_fastest)
+    if trimmed:
+        log(
+            "CLOUDFLARE WORKER",
+            f"仅保留最快 {cfg.keep_fastest} 个，过滤 {trimmed} 个较慢节点",
         )
     elapsed = time.time() - check_started
 

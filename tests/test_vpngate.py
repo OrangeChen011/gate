@@ -420,3 +420,49 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
     assert list(target.parent.glob("*.tmp-*")) == []
+
+
+def test_apply_latency_cap_filters_slow_success():
+    results = [
+        {"host": "a.opengw.net", "port": 443, "success": True, "latency_ms": 1800},
+        {"host": "b.opengw.net", "port": 443, "success": True, "latency_ms": 4200},
+        {"host": "c.opengw.net", "port": 443, "success": False, "latency_ms": None},
+    ]
+    removed = vpngate.apply_latency_cap(results, 3000)
+    assert removed == 1
+    assert results[0]["success"] is True
+    assert results[1]["success"] is False
+    assert results[1]["status"] == "filtered"
+    assert vpngate.apply_latency_cap(results, 0) == 0
+
+
+def test_recheck_success_drops_flaky_nodes(monkeypatch):
+    nodes = {
+        ("a.opengw.net", 443): Node("a.opengw.net", 443, "1.1.1.1", "Japan", "JP"),
+        ("b.opengw.net", 443): Node("b.opengw.net", 443, "2.2.2.2", "Japan", "JP"),
+    }
+    results = [
+        {"host": "a.opengw.net", "port": 443, "success": True, "latency_ms": 1500, "attempts": 1},
+        {"host": "b.opengw.net", "port": 443, "success": True, "latency_ms": 1600, "attempts": 1},
+    ]
+
+    def fake_check_all(subset, session, cfg):
+        assert cfg.check_retries == 0
+        return (
+            [
+                {"host": "a.opengw.net", "port": 443, "success": True, "latency_ms": 2100, "attempts": 1},
+                {"host": "b.opengw.net", "port": 443, "success": False, "error": "timeout", "attempts": 1},
+            ],
+            0,
+        )
+
+    monkeypatch.setattr(vpngate, "check_all", fake_check_all)
+    cfg = make_config(max_latency_ms=3000, verify_passes=2, check_retries=1)
+    still_alive, used = vpngate.recheck_success(results, nodes, None, cfg)
+    assert still_alive == 1
+    assert used == 2
+    assert results[0]["success"] is True
+    assert results[0]["latency_ms"] == 2100
+    assert results[0]["attempts"] == 2
+    assert results[1]["success"] is False
+    assert "复验未通过" in results[1]["error"]
